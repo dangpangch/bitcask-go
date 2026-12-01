@@ -65,6 +65,9 @@ func Open(options Options) (*DB, error) {
 }
 
 func (db *DB) recover() error {
+	if err := db.recoverMergeDir(); err != nil {
+		return err
+	}
 	ids, err := fileIDsFromDir(db.opts.DirPath)
 	if err != nil {
 		return err
