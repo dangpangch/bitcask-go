@@ -78,6 +78,9 @@ func (db *DB) recover() error {
 
 	activeID := ids[len(ids)-1]
 	for _, id := range ids {
+		if id != activeID && db.tryLoadHint(id) {
+			continue
+		}
 		if _, err := db.loadDataFile(id, id == activeID); err != nil {
 			return err
 		}
