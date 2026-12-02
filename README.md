@@ -9,7 +9,7 @@
 - WriteBatch（进程内原子）、升序 Iterator、基准测试
 - 纯标准库，无第三方依赖
 
-文档：[README.md](README.md) · [DESIGN.md](DESIGN.md)（协议与不变量） · [MEMORY_DISK.md](MEMORY_DISK.md)（内存/磁盘布局与容量规划）
+文档：[README.md](README.md) · [docs/DESIGN.md](docs/DESIGN.md)（协议与不变量） · [docs/MEMORY_DISK.md](docs/MEMORY_DISK.md)（内存/磁盘布局与容量规划）
 
 ## 快速开始
 
@@ -247,8 +247,8 @@ fio.go                 文件名、目录 fsync、fileID 解析
 file_lock_unix.go      flock（unix）
 file_lock_other.go     非 unix stub
 *_test.go              单元、恢复、merge、并发测试与基准
-DESIGN.md              设计说明：不变量、恢复、merge 状态机、决策记录
-MEMORY_DISK.md         内存/磁盘布局、实测占用、容量规划、优化路径
+docs/DESIGN.md         设计说明：不变量、恢复、merge 状态机、决策记录
+docs/MEMORY_DISK.md    内存/磁盘布局、实测占用、容量规划、优化路径
 ```
 
 ## 参考
