@@ -110,12 +110,12 @@ func (db *DB) tryLoadHint(id uint32) bool {
 		return false
 	}
 	for _, e := range entries {
-		db.keydir[string(e.key)] = indexEntry{
-			fileID:    id,
-			valueSize: e.valueSize,
-			valuePos:  e.valuePos,
-			timestamp: e.timestamp,
-		}
+		db.index.Set(e.key, IndexEntry{
+			FileID:    id,
+			ValueSize: e.valueSize,
+			ValuePos:  e.valuePos,
+			Timestamp: e.timestamp,
+		})
 	}
 	return true
 }

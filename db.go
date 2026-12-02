@@ -11,19 +11,20 @@ import (
 	"time"
 )
 
-// indexEntry locates the newest value for a key.
-type indexEntry struct {
-	fileID    uint32
-	valueSize uint32
-	valuePos  int64 // offset of the value inside the data file
-	timestamp uint32
-}
-
 // DB is a Bitcask database instance. A directory holds exactly one DB.
+//
+// Lock order: mergeMu → mu → writeMu → index shard → fdCache.
+//   - mu is the structural barrier: Merge install and Close take it
+//     exclusively, while point operations hold it shared for their duration.
+//     A Get therefore pins the data files it reads until its pread returns.
+//   - writeMu serializes appends and rotation; the append log is single-writer.
+//   - the index has its own per-shard locks, so point reads only exclude
+//     writers that touch the same shard.
 type DB struct {
 	opts     Options
 	mu       sync.RWMutex
-	keydir   map[string]indexEntry
+	writeMu  sync.Mutex
+	index    Index
 	active   *dataFile
 	fdCache  *fdCache
 	lockFile *os.File
@@ -51,9 +52,13 @@ func Open(options Options) (*DB, error) {
 		return nil, err
 	}
 
+	index := opts.Index
+	if index == nil {
+		index = NewShardedIndex(DefaultShardCount)
+	}
 	db := &DB{
 		opts:     opts,
-		keydir:   make(map[string]indexEntry),
+		index:    index,
 		fdCache:  newFdCache(opts.DirPath, opts.FdCacheSize),
 		lockFile: lf,
 	}
@@ -171,14 +176,14 @@ func (db *DB) loadDataFile(id uint32, truncateTail bool) (int64, error) {
 
 		key := body[:h.keySize]
 		if h.typ == recordTypeDelete {
-			delete(db.keydir, string(key))
+			db.index.Delete(key)
 		} else {
-			db.keydir[string(key)] = indexEntry{
-				fileID:    id,
-				valueSize: h.valueSize,
-				valuePos:  offset + recordHeaderSize + int64(h.keySize),
-				timestamp: h.timestamp,
-			}
+			db.index.Set(key, IndexEntry{
+				FileID:    id,
+				ValueSize: h.valueSize,
+				ValuePos:  offset + recordHeaderSize + int64(h.keySize),
+				Timestamp: h.timestamp,
+			})
 		}
 		offset += recSize
 		validEnd = offset
@@ -193,9 +198,9 @@ type recordSpec struct {
 	ts    uint32
 }
 
-type pendingIndex struct {
-	key    string
-	entry  indexEntry
+type pendingUpdate struct {
+	key    []byte
+	entry  IndexEntry
 	delete bool
 }
 
@@ -204,7 +209,8 @@ func nowTimestamp() uint32 {
 }
 
 // appendRecords writes all records with a single pwrite and only then updates
-// the keydir, so readers never observe a partial write.
+// the keydir, so readers never observe a partial write. Callers must hold
+// writeMu, so appends always land at the end of the active file.
 func (db *DB) appendRecords(records []recordSpec) error {
 	if len(records) == 0 {
 		return nil
@@ -225,22 +231,22 @@ func (db *DB) appendRecords(records []recordSpec) error {
 
 	offset := db.active.writeOffset
 	buf := make([]byte, 0, total)
-	updates := make([]pendingIndex, 0, len(records))
+	updates := make([]pendingUpdate, 0, len(records))
 	for _, r := range records {
 		rec, err := encodeRecord(r.typ, r.key, r.value, r.ts)
 		if err != nil {
 			return err
 		}
 		if r.typ == recordTypeDelete {
-			updates = append(updates, pendingIndex{key: string(r.key), delete: true})
+			updates = append(updates, pendingUpdate{key: r.key, delete: true})
 		} else {
-			updates = append(updates, pendingIndex{
-				key: string(r.key),
-				entry: indexEntry{
-					fileID:    db.active.id,
-					valueSize: uint32(len(r.value)),
-					valuePos:  offset + recordHeaderSize + int64(len(r.key)),
-					timestamp: r.ts,
+			updates = append(updates, pendingUpdate{
+				key: r.key,
+				entry: IndexEntry{
+					FileID:    db.active.id,
+					ValueSize: uint32(len(r.value)),
+					ValuePos:  offset + recordHeaderSize + int64(len(r.key)),
+					Timestamp: r.ts,
 				},
 			})
 		}
@@ -258,10 +264,10 @@ func (db *DB) appendRecords(records []recordSpec) error {
 	}
 	for _, u := range updates {
 		if u.delete {
-			delete(db.keydir, u.key)
+			db.index.Delete(u.key)
 			continue
 		}
-		db.keydir[u.key] = u.entry
+		db.index.Set(u.key, u.entry)
 	}
 	return nil
 }
@@ -298,14 +304,17 @@ func (db *DB) maybeRotate(n int64) error {
 
 // Put stores value under key. The key must not be empty; the value may be empty.
 func (db *DB) Put(key, value []byte) error {
-	db.mu.Lock()
-	defer db.mu.Unlock()
+	db.mu.RLock()
+	defer db.mu.RUnlock()
 	if db.closed {
 		return ErrDBClosed
 	}
 	if len(key) == 0 {
 		return ErrKeyIsEmpty
 	}
+
+	db.writeMu.Lock()
+	defer db.writeMu.Unlock()
 	return db.appendRecords([]recordSpec{{typ: recordTypeNormal, key: key, value: value, ts: nowTimestamp()}})
 }
 
@@ -319,38 +328,41 @@ func (db *DB) Get(key []byte) ([]byte, error) {
 	if len(key) == 0 {
 		return nil, ErrKeyIsEmpty
 	}
-	e, ok := db.keydir[string(key)]
+	e, ok := db.index.Get(key)
 	if !ok {
 		return nil, ErrKeyNotFound
 	}
 	return db.readValue(e)
 }
 
-func (db *DB) readValue(e indexEntry) ([]byte, error) {
-	f, release, err := db.fdCache.acquire(e.fileID)
+func (db *DB) readValue(e IndexEntry) ([]byte, error) {
+	f, release, err := db.fdCache.acquire(e.FileID)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
 
-	buf := make([]byte, e.valueSize)
-	if _, err := f.ReadAt(buf, e.valuePos); err != nil {
-		return nil, fmt.Errorf("%w: file %s offset %d: %v", ErrCorrupted, dataFileName(e.fileID), e.valuePos, err)
+	buf := make([]byte, e.ValueSize)
+	if _, err := f.ReadAt(buf, e.ValuePos); err != nil {
+		return nil, fmt.Errorf("%w: file %s offset %d: %v", ErrCorrupted, dataFileName(e.FileID), e.ValuePos, err)
 	}
 	return buf, nil
 }
 
 // Delete removes key by appending a tombstone record.
 func (db *DB) Delete(key []byte) error {
-	db.mu.Lock()
-	defer db.mu.Unlock()
+	db.mu.RLock()
+	defer db.mu.RUnlock()
 	if db.closed {
 		return ErrDBClosed
 	}
 	if len(key) == 0 {
 		return ErrKeyIsEmpty
 	}
-	if _, ok := db.keydir[string(key)]; !ok {
+
+	db.writeMu.Lock()
+	defer db.writeMu.Unlock()
+	if _, ok := db.index.Get(key); !ok {
 		return ErrKeyNotFound
 	}
 	return db.appendRecords([]recordSpec{{typ: recordTypeDelete, key: key, ts: nowTimestamp()}})
@@ -358,11 +370,14 @@ func (db *DB) Delete(key []byte) error {
 
 // Sync fsyncs the active data file.
 func (db *DB) Sync() error {
-	db.mu.Lock()
-	defer db.mu.Unlock()
+	db.mu.RLock()
+	defer db.mu.RUnlock()
 	if db.closed {
 		return ErrDBClosed
 	}
+
+	db.writeMu.Lock()
+	defer db.writeMu.Unlock()
 	return db.active.sync()
 }
 

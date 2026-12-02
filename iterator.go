@@ -4,9 +4,10 @@ import "sort"
 
 // Iterator walks the live keys of a DB in ascending order.
 //
-// An iterator holds the database read lock from creation until Close, so
-// writes and merges block meanwhile. Do not write to the same DB from the
-// goroutine that owns an open iterator, and close iterators before Close.
+// An iterator captures a consistent snapshot of the keydir at creation and
+// holds the database shared lock until Close: concurrent Put and Delete are
+// allowed and do not affect the snapshot, while Merge install and Close block
+// until the iterator is closed. Close iterators before closing the DB.
 type Iterator interface {
 	// Rewind moves the iterator to the first key.
 	Rewind()
@@ -20,16 +21,20 @@ type Iterator interface {
 	Key() []byte
 	// Value returns a copy of the current value.
 	Value() ([]byte, error)
-	// Close releases the snapshot and the database read lock.
+	// Close releases the snapshot and the database lock.
 	Close()
 }
 
+type iterItem struct {
+	key   string
+	entry IndexEntry
+}
+
 type dbIterator struct {
-	db      *DB
-	keys    []string
-	entries []indexEntry
-	idx     int
-	closed  bool
+	db     *DB
+	items  []iterItem
+	idx    int
+	closed bool
 }
 
 // NewIterator returns an iterator over a point-in-time set of keys. Iterators
@@ -40,15 +45,13 @@ func (db *DB) NewIterator() Iterator {
 	if db.closed {
 		return it
 	}
-	it.keys = make([]string, 0, len(db.keydir))
-	for k := range db.keydir {
-		it.keys = append(it.keys, k)
-	}
-	sort.Strings(it.keys)
-	it.entries = make([]indexEntry, len(it.keys))
-	for i, k := range it.keys {
-		it.entries[i] = db.keydir[k]
-	}
+
+	it.items = make([]iterItem, 0, db.index.Len())
+	db.index.Range(func(key string, entry IndexEntry) bool {
+		it.items = append(it.items, iterItem{key: key, entry: entry})
+		return true
+	})
+	sort.Slice(it.items, func(i, j int) bool { return it.items[i].key < it.items[j].key })
 	return it
 }
 
@@ -63,7 +66,7 @@ func (it *dbIterator) Seek(key []byte) {
 	if it.closed {
 		return
 	}
-	it.idx = sort.SearchStrings(it.keys, string(key))
+	it.idx = sort.Search(len(it.items), func(i int) bool { return it.items[i].key >= string(key) })
 }
 
 func (it *dbIterator) Next() {
@@ -74,22 +77,21 @@ func (it *dbIterator) Next() {
 }
 
 func (it *dbIterator) Valid() bool {
-	return !it.closed && it.idx >= 0 && it.idx < len(it.keys)
+	return !it.closed && it.idx >= 0 && it.idx < len(it.items)
 }
 
 func (it *dbIterator) Key() []byte {
 	if !it.Valid() {
 		return nil
 	}
-	key := it.keys[it.idx]
-	return []byte(key)
+	return []byte(it.items[it.idx].key)
 }
 
 func (it *dbIterator) Value() ([]byte, error) {
 	if !it.Valid() {
 		return nil, ErrInvalidIterator
 	}
-	return it.db.readValue(it.entries[it.idx])
+	return it.db.readValue(it.items[it.idx].entry)
 }
 
 func (it *dbIterator) Close() {
@@ -99,6 +101,5 @@ func (it *dbIterator) Close() {
 	it.closed = true
 	it.db.mu.RUnlock()
 	it.db = nil
-	it.keys = nil
-	it.entries = nil
+	it.items = nil
 }

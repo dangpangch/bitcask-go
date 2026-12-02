@@ -194,11 +194,11 @@ func TestBatchAtomicVisibility(t *testing.T) {
 				return
 			default:
 			}
-			// Read both keys under a single read lock, otherwise a commit can
-			// legitimately land between the two Get calls.
+			// Hold the shared lock while reading both entries: Batch.Commit
+			// takes the exclusive lock, so no commit can land between them.
 			db.mu.RLock()
-			ea, oka := db.keydir["a"]
-			eb, okb := db.keydir["b"]
+			ea, oka := db.index.Get([]byte("a"))
+			eb, okb := db.index.Get([]byte("b"))
 			var a, b []byte
 			var errA, errB error
 			if oka {
@@ -331,33 +331,72 @@ func TestIteratorSeek(t *testing.T) {
 	}
 }
 
-func TestIteratorBlocksWriter(t *testing.T) {
-	db := openTestDB(t, Options{DirPath: t.TempDir()})
-	if err := db.Put([]byte("k"), []byte("v")); err != nil {
-		t.Fatal(err)
+func TestIteratorDoesNotBlockWriters(t *testing.T) {
+	dir := t.TempDir()
+	opts := Options{DirPath: dir, DataFileSize: 256}
+	db := openTestDB(t, opts)
+	for i := 0; i < 16; i++ {
+		if err := db.Put([]byte(fmt.Sprintf("key-%02d", i)), bytes.Repeat([]byte("v"), 16)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if ids, err := fileIDsFromDir(dir); err != nil || len(ids) < 2 {
+		t.Fatalf("expected rotated files, got %v (%v)", ids, err)
 	}
 
 	it := db.NewIterator()
-	done := make(chan error, 1)
-	go func() {
-		done <- db.Put([]byte("k2"), []byte("v2"))
-	}()
+	defer it.Close()
+	if !it.Valid() {
+		t.Fatal("iterator should see keys")
+	}
 
+	// Writes take the shared lock too, so they must not wait for the iterator.
+	done := make(chan error, 1)
+	go func() { done <- db.Put([]byte("key-00"), []byte("updated")) }()
 	select {
 	case err := <-done:
-		it.Close()
-		t.Fatalf("Put completed while an iterator held the read lock: %v", err)
+		if err != nil {
+			t.Fatalf("Put during iteration: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Put blocked while an iterator was open")
+	}
+
+	// The snapshot keeps the value captured at creation.
+	var snapshot []byte
+	for it.Rewind(); it.Valid(); it.Next() {
+		if string(it.Key()) == "key-00" {
+			v, err := it.Value()
+			if err != nil {
+				t.Fatal(err)
+			}
+			snapshot = v
+		}
+	}
+	if !bytes.Equal(snapshot, bytes.Repeat([]byte("v"), 16)) {
+		t.Fatalf("snapshot value = %q, want the original", snapshot)
+	}
+	if got, err := db.Get([]byte("key-00")); err != nil || !bytes.Equal(got, []byte("updated")) {
+		t.Fatalf("live value = %q, %v", got, err)
+	}
+
+	// Merge install still needs the exclusive lock, so it must wait.
+	mergeDone := make(chan error, 1)
+	go func() { mergeDone <- db.Merge() }()
+	select {
+	case err := <-mergeDone:
+		t.Fatalf("Merge completed while an iterator held the shared lock: %v", err)
 	case <-time.After(50 * time.Millisecond):
 	}
 
 	it.Close()
 	select {
-	case err := <-done:
+	case err := <-mergeDone:
 		if err != nil {
-			t.Fatalf("Put after iterator close: %v", err)
+			t.Fatalf("Merge after iterator close: %v", err)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("Put did not complete after iterator close")
+	case <-time.After(5 * time.Second):
+		t.Fatal("Merge did not complete after iterator close")
 	}
 }
 

@@ -15,7 +15,7 @@ const (
 
 type mergeResult struct {
 	ids  []uint32
-	keys map[string]indexEntry
+	keys map[string]IndexEntry
 }
 
 // Merge compacts every data file except the active one. The active file is
@@ -29,7 +29,10 @@ func (db *DB) Merge() error {
 		db.mu.RUnlock()
 		return ErrDBClosed
 	}
+	// active is owned by writeMu: rotation swaps it under that lock.
+	db.writeMu.Lock()
 	activeID := db.active.id
+	db.writeMu.Unlock()
 	db.mu.RUnlock()
 
 	ids, err := fileIDsFromDir(db.opts.DirPath)
@@ -63,7 +66,7 @@ func (db *DB) stageMerge(ids []uint32) (*mergeResult, error) {
 		return nil, err
 	}
 
-	res := &mergeResult{ids: ids, keys: make(map[string]indexEntry)}
+	res := &mergeResult{ids: ids, keys: make(map[string]IndexEntry)}
 	for _, id := range ids {
 		if err := db.stageDataFile(mergeDir, id, res); err != nil {
 			return nil, err
@@ -167,11 +170,11 @@ func (db *DB) stageDataFile(mergeDir string, id uint32, res *mergeResult) error 
 					valueSize: h.valueSize,
 					valuePos:  valuePos,
 				})
-				res.keys[string(key)] = indexEntry{
-					fileID:    id,
-					valueSize: h.valueSize,
-					valuePos:  valuePos,
-					timestamp: h.timestamp,
+				res.keys[string(key)] = IndexEntry{
+					FileID:    id,
+					ValueSize: h.valueSize,
+					ValuePos:  valuePos,
+					Timestamp: h.timestamp,
 				}
 				newOffset += recSize
 			}
@@ -194,10 +197,8 @@ func (db *DB) stageDataFile(mergeDir string, id uint32, res *mergeResult) error 
 }
 
 func (db *DB) isLiveRecord(id uint32, offset int64, h recordHeader, key []byte) bool {
-	db.mu.RLock()
-	e, ok := db.keydir[string(key)]
-	db.mu.RUnlock()
-	return ok && e.fileID == id && e.valuePos == offset+recordHeaderSize+int64(h.keySize)
+	e, ok := db.index.Get(key)
+	return ok && e.FileID == id && e.ValuePos == offset+recordHeaderSize+int64(h.keySize)
 }
 
 func (db *DB) installMerge(res *mergeResult) error {
@@ -238,15 +239,29 @@ func (db *DB) installMerge(res *mergeResult) error {
 		return fail(err)
 	}
 
-	for key, e := range db.keydir {
-		if _, ok := merged[e.fileID]; !ok {
-			continue
+	// Range holds every shard lock, so collect the updates and apply them
+	// after the snapshot instead of mutating inside the callback.
+	var updates []pendingUpdate
+	var missing bool
+	var missingKey string
+	var missingFileID uint32
+	db.index.Range(func(key string, e IndexEntry) bool {
+		if _, ok := merged[e.FileID]; !ok {
+			return true
 		}
 		ne, ok := res.keys[key]
 		if !ok {
-			return fail(fmt.Errorf("%w: keydir entry %q points at merged file %d without a staged copy", ErrCorrupted, key, e.fileID))
+			missing, missingKey, missingFileID = true, key, e.FileID
+			return false
 		}
-		db.keydir[key] = ne
+		updates = append(updates, pendingUpdate{key: []byte(key), entry: ne})
+		return true
+	})
+	if missing {
+		return fail(fmt.Errorf("%w: keydir entry %q points at merged file %d without a staged copy", ErrCorrupted, missingKey, missingFileID))
+	}
+	for _, u := range updates {
+		db.index.Set(u.key, u.entry)
 	}
 	for id := range merged {
 		db.fdCache.discard(id)

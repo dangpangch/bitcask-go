@@ -20,6 +20,10 @@ type Options struct {
 	SyncWrites bool
 	// FdCacheSize bounds the number of data file handles kept open for reads.
 	FdCacheSize int
+	// Index supplies the keydir implementation. When nil, Open uses a
+	// ShardedIndex with DefaultShardCount shards. A supplied Index is owned by
+	// the DB: do not share one instance between concurrently open databases.
+	Index Index
 }
 
 // DefaultOptions returns Options with all defaults filled in except DirPath.

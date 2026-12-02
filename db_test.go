@@ -319,3 +319,23 @@ func TestConcurrentReadWrite(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestPutCopiesKeyAndValue(t *testing.T) {
+	db := openTestDB(t, Options{DirPath: t.TempDir()})
+
+	key := []byte("mutable-key")
+	value := []byte("mutable-value")
+	if err := db.Put(key, value); err != nil {
+		t.Fatal(err)
+	}
+	copy(key, []byte("XXXXXXX-key"))
+	copy(value, []byte("XXXXXXXXXXXXX"))
+
+	got, err := db.Get([]byte("mutable-key"))
+	if err != nil {
+		t.Fatalf("Get after caller mutated its buffers: %v", err)
+	}
+	if !bytes.Equal(got, []byte("mutable-value")) {
+		t.Fatalf("Get = %q, want %q", got, "mutable-value")
+	}
+}

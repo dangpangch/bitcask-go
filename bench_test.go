@@ -72,6 +72,64 @@ func BenchmarkGetRandom(b *testing.B) {
 	}
 }
 
+func BenchmarkGetParallel(b *testing.B) {
+	db, cleanup := openBenchDB(b, Options{DirPath: b.TempDir()})
+	defer cleanup()
+
+	const n = 10000
+	keys := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		keys[i] = []byte(fmt.Sprintf("key-%08d", i))
+		if err := db.Put(keys[i], bytes.Repeat([]byte("v"), 128)); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		rng := rand.New(rand.NewSource(1))
+		for pb.Next() {
+			if _, err := db.Get(keys[rng.Intn(n)]); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
+func BenchmarkMixedReadWrite(b *testing.B) {
+	db, cleanup := openBenchDB(b, Options{DirPath: b.TempDir()})
+	defer cleanup()
+
+	const n = 10000
+	keys := make([][]byte, n)
+	value := bytes.Repeat([]byte("v"), 32)
+	for i := 0; i < n; i++ {
+		keys[i] = []byte(fmt.Sprintf("key-%08d", i))
+		if err := db.Put(keys[i], value); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		rng := rand.New(rand.NewSource(1))
+		for pb.Next() {
+			k := keys[rng.Intn(n)]
+			if rng.Intn(100) < 20 {
+				if err := db.Put(k, value); err != nil {
+					b.Fatal(err)
+				}
+				continue
+			}
+			if _, err := db.Get(k); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
 func BenchmarkBatchPut(b *testing.B) {
 	db, cleanup := openBenchDB(b, Options{DirPath: b.TempDir()})
 	defer cleanup()

@@ -79,21 +79,27 @@ Open
 
 ## 5. 并发与锁顺序
 
-| 锁 | 保护 |
-|---|---|
-| `mergeMu` | 串行 Merge 与 Close |
-| `db.mu`（RWMutex） | keydir、active、closed、文件结构变更 |
-| `fdCache.mu` | 句柄表、LRU、引用计数 |
+| 锁 | 保护 | 持有者 |
+|---|---|---|
+| `mergeMu` | 串行 Merge 与 Close | Merge、Close |
+| `db.mu`（RWMutex） | 结构性屏障：`active`、`closed`、文件布局。独占时禁止一切点操作 | install、Batch.Commit、Close 取独占；Get/Put/Delete/Sync/迭代器取共享 |
+| `db.writeMu` | 追加日志与轮转（单写者） | Put、Delete、Batch.Commit、Sync |
+| `Index` 分片锁 | keydir 单个分片的读写 | 各分片独立，点操作只触碰一个分片 |
+| `fdCache.mu` | 句柄表、LRU、引用计数 | Get、迭代器 `Value`、install |
 
-**固定获取顺序**：`mergeMu → db.mu → fdCache.mu`。
+**固定获取顺序**：`mergeMu → db.mu → writeMu → index 分片 → fdCache.mu`。
 
-- `Get`：`db.mu.RLock` → `fdCache.acquire`（引用计数 +1）→ `ReadAt` → release。
-- `Put/Delete/Batch.Commit`：`db.mu.Lock` → 追加写 → 更新 keydir。
-- `NewIterator`：`db.mu.RLock` 并持有到 `Close`；`Value` 只走 `fdCache`，不重入读锁。
-- merge install：`db.mu.Lock` → rename → 更新 keydir → `fdCache.discard`。
+- `Get`：`db.mu.RLock` → `index.Get`（单分片 RLock）→ `fdCache.acquire` → `ReadAt` → release。持有共享锁直到 `pread` 返回，所以 install 不会在读取中途替换文件。
+- `Put`/`Delete`：`db.mu.RLock` → `writeMu` → 追加写 → `index.Set`。共享锁阻止 install 与自身交错，`writeMu` 保证追加点唯一；**写者不再阻塞读者**。
+- `Batch.Commit`：`db.mu.Lock`（独占）→ 追加写 → 批量更新索引。独占保证读者要么看到整批、要么全看不到。
+- `NewIterator`：`db.mu.RLock` 并持有到 `Close`；快照由 `index.Range` 提供（原子冻结全部分片）；`Value` 只走 `fdCache`，不重入锁。
+- merge stage：不持 `db.mu`，用 `index.Get` 判断 live；并发写入只会产生更新的记录，安装时自然被跳过。
+- merge install：`db.mu.Lock` → rename → `index.Range` 收集 → `index.Set` 应用 → `fdCache.discard`。
 - `Close`：`mergeMu` → `db.mu.Lock` → `closeLocked`。
 
-迭代器持读锁是有意的简化：快照无锁实现需要 pin 住被替换文件的旧 inode（引用计数已具备），但会在大库上放大 fd 占用；当前版本优先保证正确性与简单性。
+为什么区分 `db.mu` 与 `writeMu`：`db.mu` 是正确性屏障（文件替换 vs 读取），只在 install/批量/关闭时需要独占；追加日志本身只需串行化，因此普通写只拿共享锁 + `writeMu`，读与写可以真正并行。代价是迭代器不再阻塞写者——快照一致性由 `index.Range` 保证，旧记录在文件被 merge 之前始终可读。
+
+尚未解决：`fdCache.mu` 仍是全局锁，每次 `Get` 都要 acquire/release，是当前多核读扩展的瓶颈（实测 8 线程读 2.1M ops/s，profile 显示 `fdCache.acquire` 占 26%）。升级路径：分片 fd 缓存或每分片独立 LRU。
 
 ## 6. 失败模式
 
@@ -124,9 +130,12 @@ Open
 | D5 | 只合并 fileID 小于活动文件 ID 的文件 | 活动文件可能被并发写入，替换会丢失其 fd 指向的新数据 |
 | D6 | fd 引用计数 + LRU；install 时 discard | merge 替换文件后旧偏移失效，必须在写锁内失效句柄 |
 | D7 | Batch 进程内原子、崩溃非原子 | 论文原子单位是单条记录；整批 pwrite 已满足进程内一致，升级路径是批头 + CRC |
-| D8 | Iterator 持读锁 | 快照 + pin fd 需额外 fd 管理；读锁版本更简单且无陈旧偏移风险 |
+| D8 | Iterator 持共享锁，快照由 `Index.Range` 冻结 | 保持快照一致性，同时允许遍历期间的点写；pin fd 方案需为全部旧 inode 持有句柄，会放大 fd 占用 |
 | D9 | 只有活动文件允许截断尾部 | 非活动文件的损坏意味着真实数据损坏，静默截断会丢历史 |
 | D10 | Merge 显式调用、不自动调度 | 论文中 merge 由外部/后台管理；自动策略涉及阈值与 I/O 限速，暂不引入 |
+| D11 | keydir 抽象为 `Index` 接口，默认 `ShardedIndex`（16 分片） | 点操作只争用单分片；后续 ART/B-Tree 可按接口接入，上层不变 |
+| D12 | `db.mu` 只做结构性屏障，追加日志用 `writeMu` 串行 | 让读不被写阻塞；install/批量写仍需独占以保证可见性与文件替换安全 |
+| D13 | 接口热路径用 `[]byte` 而非 `string` | 避免每次 `Get` 的 `[]byte→string` 逃逸分配（实测多 1 次 alloc / 16 B）；`Set` 内部复制，`Range` 交出实现自有的 string |
 
 ## 8. 未来工作
 
@@ -135,3 +144,5 @@ Open
 - Batch 崩溃原子性：批头记录条数 + 批 CRC，恢复时丢弃不完整批。
 - 后台 merge、节流与自动触发阈值。
 - 反向迭代、TTL、压缩、指标与 Prometheus 暴露。
+
+内存占用、磁盘布局、实测数字与容量规划见 [MEMORY_DISK.md](MEMORY_DISK.md)。

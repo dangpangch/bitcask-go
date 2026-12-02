@@ -80,6 +80,9 @@ func (b *WriteBatch) Get(key []byte) ([]byte, error) {
 
 // Commit applies all queued writes. On error the batch stays open so the
 // caller can retry or close it.
+// Commit applies all queued writes. The database lock is held exclusively for
+// the index updates, so readers observe the whole batch or none of it. On
+// error the batch stays open so the caller can retry or close it.
 func (b *WriteBatch) Commit() error {
 	if b.closed {
 		return ErrBatchClosed
@@ -89,6 +92,9 @@ func (b *WriteBatch) Commit() error {
 	if b.db.closed {
 		return ErrDBClosed
 	}
+
+	b.db.writeMu.Lock()
+	defer b.db.writeMu.Unlock()
 	if err := b.db.appendRecords(b.ops); err != nil {
 		return err
 	}

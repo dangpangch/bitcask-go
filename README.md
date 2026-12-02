@@ -9,6 +9,8 @@
 - WriteBatch（进程内原子）、升序 Iterator、基准测试
 - 纯标准库，无第三方依赖
 
+文档：[README.md](README.md) · [DESIGN.md](DESIGN.md)（协议与不变量） · [MEMORY_DISK.md](MEMORY_DISK.md)（内存/磁盘布局与容量规划）
+
 ## 快速开始
 
 ```go
@@ -47,7 +49,7 @@ func main() {
 | 论文概念 | 本实现 |
 |---|---|
 | 仅追加数据文件（append-only data file） | `datafile.go`：单次 `pwrite` 追加，只读句柄走 `fd_cache.go` |
-| keydir（内存哈希表） | `db.go` 中的 `map[string]indexEntry`，条目含 `fileID/valueSize/valuePos/timestamp` |
+| keydir（内存哈希表） | `index.go` 中的 `Index` 接口 + 默认实现 `ShardedIndex`（16 个分片 map），条目为 `IndexEntry{FileID, ValueSize, ValuePos, Timestamp}` |
 | 记录 CRC 校验 | `record.go`：CRC-32 IEEE，覆盖 type/timestamp/keySize/valueSize/key/value |
 | 删除墓碑 | `type=1` 的 delete 记录，value 为空 |
 | hint 文件 | `hint.go`：merge 时生成，启动时优先加载，损坏则回退扫描 |
@@ -95,7 +97,7 @@ for it.Rewind(); it.Valid(); it.Next() {
 }
 ```
 
-迭代器在创建时对 key 集合做快照，并持续持有数据库读锁直到 `Close`。因此遍历期间写操作和 merge 会阻塞，且不能在持有迭代器的同一 goroutine 中写库；请先关闭迭代器再关闭 DB。
+迭代器在创建时对 keydir 做一次原子快照，并持有数据库共享锁直到 `Close`。遍历期间 `Put`/`Delete` 可以继续执行（不会影响快照中的值），但 merge 的安装阶段和 `Close` 会等待迭代器关闭；请先关闭迭代器再关闭 DB。
 
 ## Options
 
@@ -105,8 +107,36 @@ for it.Rewind(); it.Valid(); it.Next() {
 | `DataFileSize` | 256 MiB | 数据文件轮转阈值；超大记录允许独占新文件 |
 | `SyncWrites` | `false` | 每次写入先 fsync 再更新 keydir |
 | `FdCacheSize` | 128 | 只读数据文件句柄缓存上限 |
+| `Index` | `nil` | 自定义 keydir 实现；`nil` 时使用 `NewShardedIndex(16)` |
 
 `Options{}` 零值可用（`DataFileSize`/`FdCacheSize` 为 0 时取默认值），`DirPath` 为空返回 `ErrDirPathEmpty`，负数配置返回 `ErrOptionsInvalid`。
+
+### 自定义 keydir 索引
+
+`Index` 是 keydir 的唯一抽象：任何满足下面契约的实现都可以通过 `Options.Index` 接入（例如 ART、B-Tree、跳表），上层 `Get/Put/Delete/Batch/Merge/Iterator` 无需改动。
+
+```go
+type Index interface {
+    Get(key []byte) (IndexEntry, bool)   // 热路径，不得持有 key
+    Set(key []byte, entry IndexEntry)    // 必须复制 key
+    Delete(key []byte)
+    Range(fn func(key string, entry IndexEntry) bool)
+    Len() int
+}
+```
+
+契约：
+
+- `Get/Set/Delete` 可并发调用；实现必须自带同步（`ShardedIndex` 每分片一个 `RWMutex`）。
+- `Range` 必须提供**原子快照**：回调期间排除并发 `Set/Delete`，且不得与点操作互相死锁；回调拿到的是实现持有的 key，禁止在回调内再次调用该 `Index`。
+- `Get` 传入的 `[]byte` 只在调用期间有效，实现不得保留引用；`Set` 必须复制 key，因为调用方会复用缓冲区。
+
+```go
+db, err := bitcask.Open(bitcask.Options{
+    DirPath: "/tmp/db",
+    Index:   bitcask.NewShardedIndex(64), // 自定义分片数
+})
+```
 
 ## 磁盘格式（小端）
 
@@ -196,7 +226,7 @@ go test -run '^$' -bench . -benchtime=1s
 
 - 不支持多进程并发写；Windows 仅提供 stub（`Open` 返回 `ErrUnsupportedPlatform`）。
 - 无 TTL、压缩、加密、反向迭代、MVCC/事务隔离、网络服务层。
-- 迭代器持读锁，遍历期间写者阻塞；后续可改为快照 + pin fd。
+- 迭代器持有共享锁，merge 安装与 `Close` 会等待其关闭；点写不再被阻塞。
 - Batch 只有进程内原子性，崩溃时不保证整批原子。
 - 无自动 merge 调度，需要显式调用 `Merge()`。
 - 记录大于 `DataFileSize` 时允许写入（独占新文件，文件会超过阈值）。
@@ -217,7 +247,8 @@ fio.go                 文件名、目录 fsync、fileID 解析
 file_lock_unix.go      flock（unix）
 file_lock_other.go     非 unix stub
 *_test.go              单元、恢复、merge、并发测试与基准
-DESIGN.md              设计说明
+DESIGN.md              设计说明：不变量、恢复、merge 状态机、决策记录
+MEMORY_DISK.md         内存/磁盘布局、实测占用、容量规划、优化路径
 ```
 
 ## 参考
