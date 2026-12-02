@@ -84,7 +84,7 @@ Open
 | `mergeMu` | 串行 Merge 与 Close | Merge、Close |
 | `db.mu`（RWMutex） | 结构性屏障：`active`、`closed`、文件布局。独占时禁止一切点操作 | install、Batch.Commit、Close 取独占；Get/Put/Delete/Sync/迭代器取共享 |
 | `db.writeMu` | 追加日志与轮转（单写者） | Put、Delete、Batch.Commit、Sync |
-| `Index` 分片锁 | keydir 单个分片的读写 | 各分片独立，点操作只触碰一个分片 |
+| `Index` 内部锁 | keydir 读写 | `ShardedIndex` 每分片一个 RWMutex（点操作只触碰一个分片）；`ART`/`BTree` 各一个 RWMutex |
 | `fdCache.mu` | 句柄表、LRU、引用计数 | Get、迭代器 `Value`、install |
 
 **固定获取顺序**：`mergeMu → db.mu → writeMu → index 分片 → fdCache.mu`。
@@ -133,9 +133,11 @@ Open
 | D8 | Iterator 持共享锁，快照由 `Index.Range` 冻结 | 保持快照一致性，同时允许遍历期间的点写；pin fd 方案需为全部旧 inode 持有句柄，会放大 fd 占用 |
 | D9 | 只有活动文件允许截断尾部 | 非活动文件的损坏意味着真实数据损坏，静默截断会丢历史 |
 | D10 | Merge 显式调用、不自动调度 | 论文中 merge 由外部/后台管理；自动策略涉及阈值与 I/O 限速，暂不引入 |
-| D11 | keydir 抽象为 `Index` 接口，默认 `ShardedIndex`（16 分片） | 点操作只争用单分片；后续 ART/B-Tree 可按接口接入，上层不变 |
+| D11 | keydir 抽象为 `keydir.Index` 接口，默认 `ShardedIndex`（16 分片），另提供 `ART`、`BTree` | 点操作只争用单分片；有序结构可按接口接入，上层不变 |
+| D14 | 有序实现额外暴露 `SortedIndex`（`Sorted() bool`） | 迭代器据此跳过 O(n log n) 排序；哈希实现保持无序、不实现该接口 |
 | D12 | `db.mu` 只做结构性屏障，追加日志用 `writeMu` 串行 | 让读不被写阻塞；install/批量写仍需独占以保证可见性与文件替换安全 |
 | D13 | 接口热路径用 `[]byte` 而非 `string` | 避免每次 `Get` 的 `[]byte→string` 逃逸分配（实测多 1 次 alloc / 16 B）；`Set` 内部复制，`Range` 交出实现自有的 string |
+| D15 | ART/BTree 用单个 RWMutex，不再分片 | 有序遍历要求全局序，分片会破坏 Range 的升序语义；单锁换来有序与更低实现复杂度 |
 
 ## 8. 未来工作
 

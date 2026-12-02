@@ -51,7 +51,9 @@ func (db *DB) NewIterator() Iterator {
 		it.items = append(it.items, iterItem{key: key, entry: entry})
 		return true
 	})
-	sort.Slice(it.items, func(i, j int) bool { return it.items[i].key < it.items[j].key })
+	if s, ok := db.index.(SortedIndex); !ok || !s.Sorted() {
+		sort.Slice(it.items, func(i, j int) bool { return it.items[i].key < it.items[j].key })
+	}
 	return it
 }
 

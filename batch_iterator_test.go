@@ -444,3 +444,37 @@ func TestIteratorCloseIdempotent(t *testing.T) {
 		t.Fatal("closed iterator must stay invalid")
 	}
 }
+
+func TestIteratorWithOrderedIndex(t *testing.T) {
+	for name, newIndex := range map[string]func() Index{
+		"ART":   func() Index { return NewART() },
+		"BTree": func() Index { return NewBTree() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			db := openTestDB(t, Options{DirPath: dir, Index: newIndex()})
+			for _, k := range []string{"delta", "alpha", "charlie", "bravo"} {
+				if err := db.Put([]byte(k), []byte("v-"+k)); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			it := db.NewIterator()
+			var keys []string
+			for it.Rewind(); it.Valid(); it.Next() {
+				keys = append(keys, string(it.Key()))
+				if _, err := it.Value(); err != nil {
+					t.Fatalf("Value(%s): %v", it.Key(), err)
+				}
+			}
+			it.Close()
+			want := "[alpha bravo charlie delta]"
+			if fmt.Sprint(keys) != want {
+				t.Fatalf("keys = %v, want %s", keys, want)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

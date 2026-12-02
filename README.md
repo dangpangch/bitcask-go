@@ -7,6 +7,7 @@
 - 崩溃安全的 merge（`merge/` 暂存目录 + `MERGE_FINISHED` 提交标记）
 - flock 单写者、可配置 fsync、fd 引用计数缓存
 - WriteBatch（进程内原子）、升序 Iterator、基准测试
+- keydir 可选实现：分片哈希（默认）、ART、B-tree，见 `keydir/` 包
 - 纯标准库，无第三方依赖
 
 文档：[README.md](README.md) · [docs/DESIGN.md](docs/DESIGN.md)（协议与不变量） · [docs/MEMORY_DISK.md](docs/MEMORY_DISK.md)（内存/磁盘布局与容量规划）
@@ -49,7 +50,7 @@ func main() {
 | 论文概念 | 本实现 |
 |---|---|
 | 仅追加数据文件（append-only data file） | `datafile.go`：单次 `pwrite` 追加，只读句柄走 `fd_cache.go` |
-| keydir（内存哈希表） | `index.go` 中的 `Index` 接口 + 默认实现 `ShardedIndex`（16 个分片 map），条目为 `IndexEntry{FileID, ValueSize, ValuePos, Timestamp}` |
+| keydir（内存哈希表） | `keydir/` 包的 `Index` 接口 + 三种实现：`ShardedIndex`（默认，16 分片 map）、`ART`、`BTree`；条目为 `IndexEntry{FileID, ValueSize, ValuePos, Timestamp}` |
 | 记录 CRC 校验 | `record.go`：CRC-32 IEEE，覆盖 type/timestamp/keySize/valueSize/key/value |
 | 删除墓碑 | `type=1` 的 delete 记录，value 为空 |
 | hint 文件 | `hint.go`：merge 时生成，启动时优先加载，损坏则回退扫描 |
@@ -97,7 +98,7 @@ for it.Rewind(); it.Valid(); it.Next() {
 }
 ```
 
-迭代器在创建时对 keydir 做一次原子快照，并持有数据库共享锁直到 `Close`。遍历期间 `Put`/`Delete` 可以继续执行（不会影响快照中的值），但 merge 的安装阶段和 `Close` 会等待迭代器关闭；请先关闭迭代器再关闭 DB。
+迭代器在创建时对 keydir 做一次原子快照，并持有数据库共享锁直到 `Close`。遍历期间 `Put`/`Delete` 可以继续执行（不会影响快照中的值），但 merge 的安装阶段和 `Close` 会等待迭代器关闭；请先关闭迭代器再关闭 DB。使用 `ART`/`BTree` 时快照本身已有序，迭代器不再排序。
 
 ## Options
 
@@ -107,13 +108,27 @@ for it.Rewind(); it.Valid(); it.Next() {
 | `DataFileSize` | 256 MiB | 数据文件轮转阈值；超大记录允许独占新文件 |
 | `SyncWrites` | `false` | 每次写入先 fsync 再更新 keydir |
 | `FdCacheSize` | 128 | 只读数据文件句柄缓存上限 |
-| `Index` | `nil` | 自定义 keydir 实现；`nil` 时使用 `NewShardedIndex(16)` |
+| `Index` | `nil` | keydir 实现；`nil` 时使用 `NewShardedIndex(16)`，可选 `NewART()` / `NewBTree()` |
 
 `Options{}` 零值可用（`DataFileSize`/`FdCacheSize` 为 0 时取默认值），`DirPath` 为空返回 `ErrDirPathEmpty`，负数配置返回 `ErrOptionsInvalid`。
 
-### 自定义 keydir 索引
+### keydir 索引
 
-`Index` 是 keydir 的唯一抽象：任何满足下面契约的实现都可以通过 `Options.Index` 接入（例如 ART、B-Tree、跳表），上层 `Get/Put/Delete/Batch/Merge/Iterator` 无需改动。
+`Index` 是 keydir 的唯一抽象（`keydir/` 包），上层 `Get/Put/Delete/Batch/Merge/Iterator` 与具体实现无关。仓库自带三种实现：
+
+| 实现 | 结构 | 每 key 内存 | Get | Set | Range |
+|---|---|---|---|---|---|
+| `ShardedIndex`（默认） | 16 分片哈希 map | 116.5 B | 262 ns | 497 ns | 无序 |
+| `ART` | 自适应基数树 | **99.6 B** | 704 ns | 250 ns | 升序 48 ns/key |
+| `BTree` | B-tree（度 16） | 141.9 B | 1461 ns | 299 ns | 升序 7 ns/key |
+
+50 万 key、12 B key 的单线程实测（仅索引，不含磁盘 I/O）。哈希实现点查最快；ART 更省内存；B-tree/ART 提供有序遍历，迭代器检测到 `SortedIndex` 后跳过排序。多核混合负载下分片哈希仍最优（见 [docs/MEMORY_DISK.md](docs/MEMORY_DISK.md)）。
+
+```go
+db, err := bitcask.Open(bitcask.Options{DirPath: "/tmp/db", Index: bitcask.NewART()})
+```
+
+任何满足下面契约的实现都可以通过 `Options.Index` 接入（例如跳表），无需改动引擎。
 
 ```go
 type Index interface {
@@ -129,12 +144,13 @@ type Index interface {
 
 - `Get/Set/Delete` 可并发调用；实现必须自带同步（`ShardedIndex` 每分片一个 `RWMutex`）。
 - `Range` 必须提供**原子快照**：回调期间排除并发 `Set/Delete`，且不得与点操作互相死锁；回调拿到的是实现持有的 key，禁止在回调内再次调用该 `Index`。
+- 若 `Range` 按键升序输出，额外实现 `Sorted() bool`（`SortedIndex`），迭代器会跳过排序。
 - `Get` 传入的 `[]byte` 只在调用期间有效，实现不得保留引用；`Set` 必须复制 key，因为调用方会复用缓冲区。
 
 ```go
 db, err := bitcask.Open(bitcask.Options{
     DirPath: "/tmp/db",
-    Index:   bitcask.NewShardedIndex(64), // 自定义分片数
+    Index:   bitcask.NewShardedIndex(64), // 也可用 NewART() / NewBTree()
 })
 ```
 
@@ -243,6 +259,10 @@ hint.go                hint 读写与回退
 merge.go               merge stage/install/启动恢复
 batch.go               WriteBatch
 iterator.go            Iterator
+keydir/keydir.go       Entry、Index、SortedIndex 契约
+keydir/hash.go         分片哈希实现（默认）
+keydir/art.go          自适应基数树实现
+keydir/btree.go        B-tree 实现
 fio.go                 文件名、目录 fsync、fileID 解析
 file_lock_unix.go      flock（unix）
 file_lock_other.go     非 unix stub
