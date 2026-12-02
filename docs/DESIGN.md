@@ -138,6 +138,8 @@ Open
 | D12 | `db.mu` 只做结构性屏障，追加日志用 `writeMu` 串行 | 让读不被写阻塞；install/批量写仍需独占以保证可见性与文件替换安全 |
 | D13 | 接口热路径用 `[]byte` 而非 `string` | 避免每次 `Get` 的 `[]byte→string` 逃逸分配（实测多 1 次 alloc / 16 B）；`Set` 内部复制，`Range` 交出实现自有的 string |
 | D15 | ART/BTree 用单个 RWMutex，不再分片 | 有序遍历要求全局序，分片会破坏 Range 的升序语义；单锁换来有序与更低实现复杂度 |
+| D16 | ART/B-tree 直接封装成熟开源库（google/btree v1.1.3、plar/go-adaptive-radix-tree v1.0.7），不自研 | 这两个结构删除/重平衡的正确性风险高；成熟库经大量项目验证。代价是接口装箱与 key 转换：点查中位数 113/434/677 ns（哈希/ART/B-tree）、ART 内存 125.3 B/key（自研版为 99.6），换来可维护性 |
+| D17 | 依赖用 `go mod vendor` 固化并提交 | 构建与测试不依赖网络或 GOMODCACHE；升级走 `go get` + `go mod tidy && go mod vendor` |
 
 ## 8. 未来工作
 

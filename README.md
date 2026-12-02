@@ -7,8 +7,8 @@
 - 崩溃安全的 merge（`merge/` 暂存目录 + `MERGE_FINISHED` 提交标记）
 - flock 单写者、可配置 fsync、fd 引用计数缓存
 - WriteBatch（进程内原子）、升序 Iterator、基准测试
-- keydir 可选实现：分片哈希（默认）、ART、B-tree，见 `keydir/` 包
-- 纯标准库，无第三方依赖
+- keydir 可选实现：分片哈希（默认）、ART（[plar/go-adaptive-radix-tree](https://github.com/plar/go-adaptive-radix-tree)）、B-tree（[google/btree](https://github.com/google/btree)），见 `keydir/` 包
+- 依赖经 `vendor/` 固化，构建无需网络
 
 文档：[README.md](README.md) · [docs/DESIGN.md](docs/DESIGN.md)（协议与不变量） · [docs/MEMORY_DISK.md](docs/MEMORY_DISK.md)（内存/磁盘布局与容量规划）
 
@@ -116,13 +116,13 @@ for it.Rewind(); it.Valid(); it.Next() {
 
 `Index` 是 keydir 的唯一抽象（`keydir/` 包），上层 `Get/Put/Delete/Batch/Merge/Iterator` 与具体实现无关。仓库自带三种实现：
 
-| 实现 | 结构 | 每 key 内存 | Get | Set | Range |
+| 实现 | 结构 | 每 key 内存 | Get | Set | Range（10 万 key） |
 |---|---|---|---|---|---|
-| `ShardedIndex`（默认） | 16 分片哈希 map | 116.5 B | 262 ns | 497 ns | 无序 |
-| `ART` | 自适应基数树 | **99.6 B** | 704 ns | 250 ns | 升序 48 ns/key |
-| `BTree` | B-tree（度 16） | 141.9 B | 1461 ns | 299 ns | 升序 7 ns/key |
+| `ShardedIndex`（默认） | 16 分片哈希 map | 116.5 B | **113 ns** | 168 ns | 无序，1.2 ms |
+| `ART` | [plar/go-adaptive-radix-tree](https://github.com/plar/go-adaptive-radix-tree) | 125.3 B | 434 ns | 205 ns (2 allocs) | 升序，6.1 ms |
+| `BTree` | [google/btree](https://github.com/google/btree)（度 16） | 123.7 B | 677 ns | 701 ns | 升序，2.5 ms |
 
-50 万 key、12 B key 的单线程实测（仅索引，不含磁盘 I/O）。哈希实现点查最快；ART 更省内存；B-tree/ART 提供有序遍历，迭代器检测到 `SortedIndex` 后跳过排序。多核混合负载下分片哈希仍最优（见 [docs/MEMORY_DISK.md](docs/MEMORY_DISK.md)）。
+数据来自 `go test -bench BenchmarkIndex`（10 万 key，单线程，5 次采样中位数，仅索引，不含磁盘 I/O）+ 50 万 key 的内存实测；同机波动可达 ±30%。分片哈希点查最快且零分配；ART/B-tree 的代价是 `[]byte`→`string` 转换（Range 每 key 一次分配）和接口装箱（ART 的 value 是 `interface{}`），换来有序遍历——迭代器检测到 `SortedIndex` 后跳过排序。多核混合负载下分片哈希仍最优（见 [docs/MEMORY_DISK.md](docs/MEMORY_DISK.md)）。
 
 ```go
 db, err := bitcask.Open(bitcask.Options{DirPath: "/tmp/db", Index: bitcask.NewART()})
@@ -261,8 +261,9 @@ batch.go               WriteBatch
 iterator.go            Iterator
 keydir/keydir.go       Entry、Index、SortedIndex 契约
 keydir/hash.go         分片哈希实现（默认）
-keydir/art.go          自适应基数树实现
-keydir/btree.go        B-tree 实现
+keydir/art.go          ART 封装（plar/go-adaptive-radix-tree）
+keydir/btree.go        B-tree 封装（google/btree）
+vendor/                固化的第三方依赖
 fio.go                 文件名、目录 fsync、fileID 解析
 file_lock_unix.go      flock（unix）
 file_lock_other.go     非 unix stub
@@ -270,6 +271,22 @@ file_lock_other.go     非 unix stub
 docs/DESIGN.md         设计说明：不变量、恢复、merge 状态机、决策记录
 docs/MEMORY_DISK.md    内存/磁盘布局、实测占用、容量规划、优化路径
 ```
+
+## 第三方依赖
+
+| 模块 | 版本 | 用途 | 许可证 |
+|---|---|---|---|
+| [github.com/google/btree](https://github.com/google/btree) | v1.1.3 | `keydir.BTree`（泛型 B-tree） | Apache-2.0 |
+| [github.com/plar/go-adaptive-radix-tree](https://github.com/plar/go-adaptive-radix-tree) | v1.0.7 | `keydir.ART`（自适应基数树） | MIT |
+
+依赖通过 `go mod vendor` 固化在 `vendor/`，`go build`/`go test` 不需要网络或模块缓存。升级方式：
+
+```bash
+go get github.com/google/btree@latest github.com/plar/go-adaptive-radix-tree@latest
+go mod tidy && go mod vendor
+```
+
+两个库都不是并发安全的，`keydir` 的封装用各自的 `sync.RWMutex` 串行化，`Range` 期间持有读锁以提供原子快照。
 
 ## 参考
 

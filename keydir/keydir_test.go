@@ -301,59 +301,10 @@ func TestARTDeepPrefixes(t *testing.T) {
 	if ix.Len() != 0 {
 		t.Fatalf("Len after deleting everything = %d", ix.Len())
 	}
-	if ix.root != nil && artCount(ix.root) != 0 {
-		t.Fatalf("tree still holds %d leaves", artCount(ix.root))
-	}
 
 	// The tree must stay usable after collapsing to empty.
 	ix.Set([]byte("again"), entry(9, 9))
 	if got, ok := ix.Get([]byte("again")); !ok || got.FileID != 9 {
 		t.Fatalf("Get after re-insert = %+v, %v", got, ok)
 	}
-}
-
-func TestBTreeInvariants(t *testing.T) {
-	ix := NewBTree()
-	rng := rand.New(rand.NewSource(3))
-	keys := randomKeys(rng, 400)
-
-	for i := 0; i < 6000; i++ {
-		k := keys[rng.Intn(len(keys))]
-		if rng.Intn(100) < 40 {
-			ix.Delete([]byte(k))
-		} else {
-			ix.Set([]byte(k), entry(uint32(i), int64(i)))
-		}
-		if !checkBTreeInvariants(ix.root, true) {
-			t.Fatalf("invariant broken after step %d (key %q)", i, k)
-		}
-	}
-}
-
-func checkBTreeInvariants(n *btreeNode, root bool) bool {
-	if n == nil {
-		return true
-	}
-	if !root {
-		if len(n.keys) < btreeMinKeys || len(n.keys) > btreeMaxKeys {
-			return false
-		}
-	}
-	if n.kids == nil {
-		return true
-	}
-	if len(n.kids) != len(n.keys)+1 {
-		return false
-	}
-	for i := 1; i < len(n.keys); i++ {
-		if n.keys[i-1] >= n.keys[i] {
-			return false
-		}
-	}
-	for i := range n.kids {
-		if !checkBTreeInvariants(n.kids[i], false) {
-			return false
-		}
-	}
-	return true
 }

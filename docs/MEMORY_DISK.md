@@ -324,10 +324,10 @@ T_open ≈ Σ文件 (open + stat)
 | `IndexEntry` 大小 | 24 B |
 | keydir 内存 | 116.6 B/key（key 12 B，分片前后一致）；132.7 B/key（key 32 B） |
 | 1M key 的 keydir | 111 MiB（分片哈希） |
-| 每 key 内存（50 万 key，12 B key） | 哈希 116.5 B；ART 99.6 B；B-tree 141.9 B |
-| 索引点查（50 万 key，单线程） | 哈希 262 ns；ART 704 ns；B-tree 1461 ns |
-| 索引写入（同上） | 哈希 497 ns；ART 250 ns；B-tree 299 ns |
-| 有序全量遍历 | ART 48 ns/key；B-tree 7 ns/key；哈希需额外排序 |
+| 每 key 内存（50 万 key，12 B key） | 哈希 116.5 B；ART 125.3 B；B-tree 123.7 B（开源库封装） |
+| 索引点查（10 万 key，5 次中位数） | 哈希 113 ns（0 alloc）；ART 434 ns；B-tree 677 ns |
+| 索引写入（同上） | 哈希 168 ns（1 alloc）；ART 205 ns（2 allocs）；B-tree 701 ns |
+| 有序全量遍历（10 万 key，中位数） | ART 6.1 ms；B-tree 2.5 ms；哈希 1.2 ms 但需额外排序 |
 | map 插入成本 | 62 ns@200k 预分配；271 ns@1M 预分配；462 ns@1M 增量 |
 | 每记录磁盘 | 17 + keyLen + valueLen（157 B @ 12+128） |
 | 每 hint 记录 | 24 + keyLen（36 B @ 12 B key） |
@@ -373,7 +373,7 @@ MERGE 峰值 ≈ DISK × 1.35
 |---|---|---|---|
 | 单一大 map 的锁争用 | 写者持独占锁时读者全部阻塞；混合 8 线程仅 1.11 M ops/s | 分片 keydir + 结构性锁拆分（`db.mu` 共享 + `writeMu` 串行追加） | **已完成，+36%** |
 | fd 缓存全局锁 | 读扩展在 4 线程见顶（2.10 M），profile 中 `fdCache.acquire` 占 26%，`lockSlow`+`procyield` 显著 | 分片 fd 缓存（每分片独立 LRU） | 待办，当前多核读的真实瓶颈 |
-| map 桶 + string header 约 68 B/key | 116.6 B/key 中约 68 B 非业务数据 | 换 `NewART()`（实测 99.6 B/key，省 15%）或 key arena | **ART 已可用**；arena 待办 |
+| map 桶 + string header 约 68 B/key | 116.6 B/key 中约 68 B 非业务数据 | key arena（单个 `[]byte` + 偏移）；`NewART()` 实测 125.3 B/key，并不更省 | arena 待办；ART 的价值是有序遍历 |
 | `IndexEntry` 24 B（填充 4 B） | `unsafe.Sizeof` | 位域打包成 16 B（fileID 24 bit + valuePos 40 bit） | 同上，属实现内部优化 |
 | 增量扩容 | 462 vs 271 ns/insert @1M | 按 hint 条数预分配；分片后每次只扩容 1/16 | 待办 |
 | 启动仍逐 key 插入 | 542–562 ms/1M（分片前后一致），keydir 占大头 | 并行构建（分片后合并）或按 hint 预分配 | 待办；ART/B-tree 不改变插入次数 |
