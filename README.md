@@ -10,7 +10,7 @@
 - keydir 可选实现：分片哈希（默认）、ART（[plar/go-adaptive-radix-tree](https://github.com/plar/go-adaptive-radix-tree)）、B-tree（[google/btree](https://github.com/google/btree)），见 `keydir/` 包
 - 依赖经 `vendor/` 固化，构建无需网络
 
-文档：[README.md](README.md) · [docs/DESIGN.md](docs/DESIGN.md)（协议与不变量） · [docs/MEMORY_DISK.md](docs/MEMORY_DISK.md)（内存/磁盘布局与容量规划）
+文档：[README.md](README.md) · [docs/DESIGN.md](docs/DESIGN.md)（协议与不变量） · [docs/MEMORY_DISK.md](docs/MEMORY_DISK.md)（内存/磁盘布局与容量规划） · [docs/PERF.md](docs/PERF.md)（性能测试报告）
 
 ## 快速开始
 
@@ -268,8 +268,11 @@ fio.go                 文件名、目录 fsync、fileID 解析
 file_lock_unix.go      flock（unix）
 file_lock_other.go     非 unix stub
 *_test.go              单元、恢复、merge、并发测试与基准
+cmd/perf-latency/      端到端吞吐与延迟分位探针
+cmd/perf-disk/         真实磁盘 fsync 成本探针
 docs/DESIGN.md         设计说明：不变量、恢复、merge 状态机、决策记录
 docs/MEMORY_DISK.md    内存/磁盘布局、实测占用、容量规划、优化路径
+docs/PERF.md           性能测试报告（环境、结果、复现命令）
 ```
 
 ## 第三方依赖
